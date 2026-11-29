@@ -194,6 +194,7 @@ In Docker, prefix them with `docker compose run --rm whatsapp-mcp`.
 | --- | --- |
 | `get_status` | Linked/connected state, sync progress, pending pairing code |
 | `pair_device` | Link the account with a pairing code (or a QR image with `use_qr`) |
+| `reconnect` | Reconnect with the stored session when it's linked but offline (no re-pairing) |
 | `list_chats` | Chats by recent activity, with last message; filter by name, group/direct |
 | `get_chat` | Chat details; group topic and participants |
 | `list_messages` | Messages in a chat, with time range and sender filters |
@@ -291,6 +292,13 @@ drops the dead session and the tools say so; `get_status` shows `device_removed`
 reason. Call `pair_device` to link again, with no restart needed. Stored chats and messages are
 kept. Contacts are part of the WhatsApp session, so `search_contacts` is empty until WhatsApp syncs
 them again after re-linking.
+
+If the connection drops but the device is still linked, the server reconnects by itself: a
+watchdog checks every 15 seconds and, after giving whatsmeow 45 seconds to recover on its own,
+retries with backoff (up to every 5 minutes). This also covers a server that started before the
+network was up. `get_status` shows `last_connected` and `last_disconnect`, and the `reconnect`
+tool retries right away. If `last_disconnect` says the session was replaced by another client,
+two copies of the server are using the same data directory; stop one of them.
 
 ## Notes
 

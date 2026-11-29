@@ -283,5 +283,6 @@ func StartAccount(ctx context.Context, dataDir, id string, log waLog.Logger) (*W
 			log.Errorf("Failed to connect to WhatsApp: %v", err)
 		}
 	}
+	wa.StartWatchdog()
 	return wa, nil
 }

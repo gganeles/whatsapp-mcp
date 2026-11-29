@@ -45,6 +45,8 @@ type WhatsApp struct {
 	removed   *deviceRemoval
 	tempBan   string // latest temporary ban notice from WhatsApp, if any
 
+	conn connState
+
 	groupMu    sync.Mutex
 	groupNames map[types.JID]string // known group names; "" means a lookup is pending or failed
 }
@@ -90,6 +92,7 @@ func NewWhatsApp(ctx context.Context, dataDir, phone string, log waLog.Logger) (
 
 		container:  container,
 		groupNames: make(map[types.JID]string),
+		conn:       connState{stop: make(chan struct{})},
 	}
 	wa.client = wa.newClient(device)
 	return wa, nil
@@ -103,6 +106,8 @@ type deviceRemoval struct {
 
 func (wa *WhatsApp) newClient(device *store.Device) *whatsmeow.Client {
 	c := whatsmeow.NewClient(device, wa.log.Sub("Client"))
+	// Keep retrying in the background when the network isn't up yet at startup.
+	c.InitialAutoReconnect = true
 	c.AddEventHandler(func(evt any) { wa.handleEvent(c, evt) })
 	return c
 }
@@ -354,6 +359,7 @@ func (wa *WhatsApp) SyncCount() int {
 }
 
 func (wa *WhatsApp) Close() {
+	wa.conn.stopOnce.Do(func() { close(wa.conn.stop) })
 	wa.Client().Disconnect()
 	_ = wa.Store.Close()
 }
@@ -361,6 +367,9 @@ func (wa *WhatsApp) Close() {
 // handleEvent handles an event from client c, which may already have been replaced.
 func (wa *WhatsApp) handleEvent(c *whatsmeow.Client, rawEvt any) {
 	ctx := context.Background()
+	if c == wa.Client() && wa.handleConnEvent(rawEvt) {
+		return
+	}
 	switch evt := rawEvt.(type) {
 	case *events.Message:
 		wa.storeMessage(ctx, wa.Store, evt)
