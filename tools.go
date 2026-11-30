@@ -76,6 +76,12 @@ func NewMCPServer(resolve ToolResolver, version string, readOnly bool, uploads *
 		mcp.WithDestructiveHintAnnotation(false),
 	), bind(resolve, (*tools).pairDevice))
 
+	s.AddTool(mcp.NewTool("reconnect",
+		mcp.WithDescription("Reconnect to WhatsApp with the stored session when get_status shows linked but not connected. Doesn't need the phone or a new pairing. The server also retries on its own in the background."),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), bind(resolve, (*tools).reconnect))
+
 	s.AddTool(mcp.NewTool("list_chats",
 		mcp.WithDescription("List chats, most recently active first, with the last message of each."),
 		mcp.WithString("query", mcp.Description("Only chats whose name or JID contains this text.")),
@@ -218,7 +224,7 @@ func (t *tools) requireConnected() error {
 		return t.wa.NotLinkedError()
 	}
 	if !t.wa.Client().IsConnected() {
-		return errors.New("not connected to WhatsApp right now; try again in a moment")
+		return errors.New("not connected to WhatsApp right now; try again in a moment, or call reconnect")
 	}
 	return nil
 }
@@ -312,7 +318,7 @@ func (t *tools) getStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 	}
 	status := map[string]any{
 		"linked":               t.wa.LoggedIn(),
-		"connected":            t.wa.Client().IsConnected(),
+		"connected":            t.wa.Healthy(),
 		"stored_chats":         chats,
 		"stored_messages":      msgs,
 		"history_sync_batches": t.wa.SyncCount(),
@@ -338,6 +344,17 @@ func (t *tools) getStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 	if ban := t.wa.TempBan(); ban != "" {
 		status["temporary_ban"] = ban
 	}
+	lastConnected, lastDrop, attempts := t.wa.ConnectionInfo()
+	if !lastConnected.IsZero() {
+		status["last_connected"] = lastConnected.Format(time.RFC3339)
+	}
+	if lastDrop != nil {
+		status["last_disconnect"] = map[string]any{"reason": lastDrop.Reason, "at": lastDrop.At.Format(time.RFC3339)}
+	}
+	if t.wa.LoggedIn() && !t.wa.Healthy() {
+		status["reconnect_attempts"] = attempts
+		status["hint"] = "Linked but offline. The server retries on its own; call reconnect to try right away."
+	}
 	if !t.wa.LoggedIn() {
 		if r := t.wa.Removal(); r != nil {
 			status["device_removed"] = map[string]any{"reason": r.Reason, "at": r.At.Format(time.RFC3339)}
@@ -351,6 +368,16 @@ func (t *tools) getStatus(ctx context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		}
 	}
 	return jsonResult(status)
+}
+
+func (t *tools) reconnect(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if t.wa.Healthy() {
+		return mcp.NewToolResultText("Already connected to WhatsApp."), nil
+	}
+	if err := t.wa.Reconnect(ctx); err != nil {
+		return errResult(err)
+	}
+	return mcp.NewToolResultText("Reconnected to WhatsApp. Messages sent while offline will sync in shortly."), nil
 }
 
 func (t *tools) pairDevice(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
