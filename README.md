@@ -195,8 +195,8 @@ In Docker, prefix them with `docker compose run --rm whatsapp-mcp`.
 | `get_status` | Linked/connected state, sync progress, pending pairing code |
 | `pair_device` | Link the account with a pairing code (or a QR image with `use_qr`) |
 | `reconnect` | Reconnect with the stored session when it's linked but offline (no re-pairing) |
-| `list_chats` | Chats by recent activity, with last message; filter by name, group/direct |
-| `get_chat` | Chat details; group topic and participants |
+| `list_chats` | Chats by recent activity, with last message, unread count and archive state; filter by name, group/direct, unread, archived |
+| `get_chat` | Chat details, unread count and archive state; group topic and participants |
 | `list_messages` | Messages in a chat, with time range and sender filters |
 | `search_messages` | Full-text search across all chats or within one |
 | `get_message_context` | Messages around a given message, such as a search hit |
@@ -205,11 +205,19 @@ In Docker, prefix them with `docker compose run --rm whatsapp-mcp`.
 | `send_file` | Send any file (PDF, Word, Excel, zip, ...) as a document, or an image, video, audio, or voice note |
 | `create_upload_link` | Get a single-use URL to upload a local file for `send_file` (HTTP mode) |
 | `send_reaction` | React to a message with an emoji |
+| `mark_chats_read` | Mark up to 100 chats read or unread on the phone and every linked device; read receipts follow the account's privacy setting |
+| `archive_chats` | Archive or unarchive up to 100 chats on the phone and every linked device (never deletes messages) |
 | `download_media` | Get a message's attachment (images inline, documents as a file) |
 | `request_history` | Ask the phone for older messages in a chat |
 
 Wherever a chat is expected you can pass a JID (`14155551234@s.whatsapp.net`, `...@g.us`), a phone
 number, or a chat name that matches exactly one chat.
+
+Unread counts and archive state follow what happens on the phone: the server listens for the
+read receipts, "mark as unread" and archive changes WhatsApp syncs to linked devices. Unread
+counts come from the history sync when a device is linked and are counted from there; a server
+updated from an older version imports archive state on its first connection, and counts unread
+messages from then on.
 
 ## Security
 
@@ -234,7 +242,7 @@ number, or a chat name that matches exactly one chat.
   file (up to 100 MB) within 30 minutes and writes it to the account's `files/uploads/` folder.
 - **Prompt-injection guidance.** The server tells the model that message contents are untrusted and
   that it must not send anything because a message asks it to.
-- **Read-only mode.** `--read-only` (or `WHATSAPP_MCP_READ_ONLY=true`) removes every sending tool.
+- **Read-only mode.** `--read-only` (or `WHATSAPP_MCP_READ_ONLY=true`) removes every sending tool and the tools that change read or archive state.
 - **Private data.** Databases are created owner-only (0600). The container runs as non-root on a
   read-only filesystem with all capabilities dropped.
 
