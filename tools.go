@@ -83,16 +83,19 @@ func NewMCPServer(resolve ToolResolver, version string, readOnly bool, uploads *
 	), bind(resolve, (*tools).reconnect))
 
 	s.AddTool(mcp.NewTool("list_chats",
-		mcp.WithDescription("List chats, most recently active first, with the last message of each."),
+		mcp.WithDescription("List chats, most recently active first, with the last message of each, the unread count, "+
+			"whether the chat is marked as unread, and whether it is archived."),
 		mcp.WithString("query", mcp.Description("Only chats whose name or JID contains this text.")),
 		mcp.WithString("kind", mcp.Description("Restrict to group or direct chats."), mcp.Enum("all", "group", "direct")),
+		mcp.WithBoolean("unread_only", mcp.Description("Only chats with unread messages or marked as unread.")),
+		mcp.WithBoolean("archived", mcp.Description("true for only archived chats, false for only chats that aren't archived. Leave out for both.")),
 		mcp.WithNumber("limit", mcp.Description("Maximum chats to return."), mcp.DefaultNumber(30)),
 		mcp.WithNumber("offset", mcp.Description("Number of chats to skip, for paging."), mcp.DefaultNumber(0)),
 		mcp.WithReadOnlyHintAnnotation(true),
 	), bind(resolve, (*tools).listChats))
 
 	s.AddTool(mcp.NewTool("get_chat",
-		mcp.WithDescription("Get details about one chat. For groups this includes the topic and participants."),
+		mcp.WithDescription("Get details about one chat, including its unread count, whether it is marked as unread, and whether it is archived. For groups this includes the topic and participants."),
 		mcp.WithString("chat", mcp.Required(), mcp.Description("Chat JID, phone number, or chat name.")),
 		mcp.WithReadOnlyHintAnnotation(true),
 	), bind(resolve, (*tools).getChat))
@@ -136,6 +139,7 @@ func NewMCPServer(resolve ToolResolver, version string, readOnly bool, uploads *
 
 	if !readOnly {
 		addSendTools(s, resolve, uploads)
+		addChatStateTools(s, resolve)
 	}
 
 	s.AddTool(mcp.NewTool("download_media",
@@ -416,8 +420,11 @@ func (t *tools) pairDevice(ctx context.Context, req mcp.CallToolRequest) (*mcp.C
 
 func (t *tools) listChats(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	kind := req.GetString("kind", "all")
-	chats, err := t.wa.Store.ListChats(ctx, req.GetString("query", ""), kind == "group", kind == "direct",
-		req.GetInt("limit", 30), req.GetInt("offset", 0))
+	chats, err := t.wa.Store.ListChatsFiltered(ctx, ChatFilter{
+		Query: req.GetString("query", ""), GroupsOnly: kind == "group", DirectOnly: kind == "direct",
+		UnreadOnly: req.GetBool("unread_only", false), Archived: boolFilter(req, "archived"),
+		Limit: req.GetInt("limit", 30), Offset: req.GetInt("offset", 0),
+	})
 	if err != nil {
 		return errResult(err)
 	}
@@ -433,11 +440,15 @@ func (t *tools) getChat(ctx context.Context, req mcp.CallToolRequest) (*mcp.Call
 		return errResult(err)
 	}
 	out := map[string]any{"jid": jid.String()}
-	if chat, _ := t.wa.Store.GetChat(ctx, jid.String()); chat != nil {
+	if chat, _ := t.wa.findChat(ctx, jid); chat != nil {
+		out["jid"] = chat.JID
 		out["name"] = chat.Name
+		out["unread_count"] = chat.UnreadCount
+		out["marked_unread"] = chat.MarkedUnread
+		out["archived"] = chat.Archived
 		out["is_group"] = chat.IsGroup
 		out["last_message_time"] = chat.LastMessageTime
-		out["stored_messages"], _ = t.wa.Store.CountMessages(ctx, jid.String())
+		out["stored_messages"], _ = t.wa.Store.CountMessages(ctx, chat.JID)
 	}
 	if jid.Server == types.GroupServer && t.requireConnected() == nil {
 		info, err := t.wa.Client().GetGroupInfo(ctx, jid)

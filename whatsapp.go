@@ -47,6 +47,8 @@ type WhatsApp struct {
 
 	conn connState
 
+	appStateMu sync.Mutex // one batch of archive/read changes at a time
+
 	groupMu    sync.Mutex
 	groupNames map[types.JID]string // known group names; "" means a lookup is pending or failed
 }
@@ -370,14 +372,19 @@ func (wa *WhatsApp) handleEvent(c *whatsmeow.Client, rawEvt any) {
 	if c == wa.Client() && wa.handleConnEvent(rawEvt) {
 		return
 	}
+	if wa.handleChatStateEvent(ctx, rawEvt) {
+		return
+	}
 	switch evt := rawEvt.(type) {
 	case *events.Message:
-		wa.storeMessage(ctx, wa.Store, evt)
+		existed, _ := wa.Store.MessageExists(ctx, wa.normalizeJID(ctx, evt.Info.Chat).String(), evt.Info.ID)
+		wa.countLiveMessage(ctx, wa.storeMessage(ctx, wa.Store, evt), existed)
 	case *events.HistorySync:
 		wa.storeHistorySync(ctx, evt.Data)
 	case *events.Connected:
 		wa.log.Infof("Connected to WhatsApp")
 		go wa.refreshGroups(ctx)
+		go wa.importChatState()
 	case *events.GroupInfo:
 		if evt.Name != nil {
 			wa.setGroupName(ctx, evt.JID, evt.Name.Name)
@@ -486,10 +493,11 @@ func (wa *WhatsApp) chatName(ctx context.Context, st *MessageStore, chat types.J
 	return ""
 }
 
-func (wa *WhatsApp) storeMessage(ctx context.Context, st *MessageStore, evt *events.Message) {
+// storeMessage stores a message and returns it, or nil if it isn't one that gets stored.
+func (wa *WhatsApp) storeMessage(ctx context.Context, st *MessageStore, evt *events.Message) *Message {
 	chat := wa.normalizeJID(ctx, evt.Info.Chat)
 	if chat.Server == types.BroadcastServer && chat.User == "status" {
-		return // skip status updates
+		return nil // skip status updates
 	}
 	sender := wa.normalizeJID(ctx, evt.Info.Sender)
 	if !evt.Info.SenderAlt.IsEmpty() && sender.Server == types.HiddenUserServer {
@@ -507,12 +515,12 @@ func (wa *WhatsApp) storeMessage(ctx context.Context, st *MessageStore, evt *eve
 		case waE2E.ProtocolMessage_REVOKE:
 			_ = st.DeleteMessage(ctx, chat.String(), target)
 		}
-		return
+		return nil
 	}
 
 	m := buildMessage(evt.Message)
 	if m == nil {
-		return
+		return nil
 	}
 	m.ChatJID = chat.String()
 	m.ID = evt.Info.ID
@@ -531,7 +539,9 @@ func (wa *WhatsApp) storeMessage(ctx context.Context, st *MessageStore, evt *eve
 	}
 	if err := st.SaveMessage(ctx, m); err != nil {
 		wa.log.Warnf("Failed to store message %s: %v", m.ID, err)
+		return nil
 	}
+	return m
 }
 
 func (wa *WhatsApp) storeHistorySync(ctx context.Context, data *waHistorySync.HistorySync) {
@@ -539,6 +549,12 @@ func (wa *WhatsApp) storeHistorySync(ctx context.Context, data *waHistorySync.Hi
 	wa.syncCount++
 	wa.mu.Unlock()
 	stored := 0
+	// Bootstrap, full and recent syncs carry each chat's current unread count and flags.
+	withState := false
+	switch data.GetSyncType() {
+	case waHistorySync.HistorySync_INITIAL_BOOTSTRAP, waHistorySync.HistorySync_FULL, waHistorySync.HistorySync_RECENT:
+		withState = true
+	}
 	err := wa.Store.WithTx(ctx, func(tx *MessageStore) error {
 		for _, conv := range data.GetConversations() {
 			chatJID, err := types.ParseJID(conv.GetID())
@@ -563,6 +579,12 @@ func (wa *WhatsApp) storeHistorySync(ctx context.Context, data *waHistorySync.Hi
 			}
 			if err = tx.UpsertChat(ctx, normalized.String(), name, normalized.Server == types.GroupServer, last); err != nil {
 				return err
+			}
+			if withState {
+				if err = wa.storeSyncedChatState(ctx, tx, chatJID, normalized, int(conv.GetUnreadCount()),
+					conv.GetMarkedAsUnread(), conv.GetArchived()); err != nil {
+					return err
+				}
 			}
 			for _, hm := range conv.GetMessages() {
 				evt, err := wa.Client().ParseWebMessage(chatJID, hm.GetMessage())

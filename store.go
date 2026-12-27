@@ -31,6 +31,24 @@ type Chat struct {
 	LastMessageTime time.Time `json:"last_message_time"`
 	LastMessage     string    `json:"last_message,omitempty"`
 	LastSender      string    `json:"last_sender,omitempty"`
+	UnreadCount     int       `json:"unread_count"`
+	MarkedUnread    bool      `json:"marked_unread"`
+	Archived        bool      `json:"archived"`
+
+	// AppJID is the JID WhatsApp's own apps use for this chat in synced settings (archive,
+	// read state, ...), when known. It can be the @lid form of a chat stored by phone number.
+	AppJID string `json:"-"`
+}
+
+// ChatFilter selects chats for ListChatsFiltered.
+type ChatFilter struct {
+	Query      string // case-insensitive substring of the name or JID
+	GroupsOnly bool
+	DirectOnly bool
+	UnreadOnly bool  // chats with unread messages or marked as unread
+	Archived   *bool // nil for all chats
+	Limit      int
+	Offset     int
 }
 
 type Message struct {
@@ -54,7 +72,7 @@ type Message struct {
 	Raw []byte `json:"-"`
 }
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schema = `
 CREATE TABLE IF NOT EXISTS chats (
@@ -62,6 +80,12 @@ CREATE TABLE IF NOT EXISTS chats (
 	name              TEXT NOT NULL DEFAULT '',
 	is_group          INTEGER NOT NULL DEFAULT 0,
 	last_message_time INTEGER NOT NULL DEFAULT 0
+	-- unread_count, marked_unread, archived and app_jid are added by migrateChats.
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS chats_last_message ON chats (last_message_time DESC);
 
@@ -121,12 +145,57 @@ func OpenMessageStore(path string) (*MessageStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to create schema: %w", err)
 	}
+	if err = migrateChats(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to upgrade schema: %w", err)
+	}
 	if _, err = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	restrictPermissions(path)
 	return &MessageStore{db: db, q: db}, nil
+}
+
+// chatColumns are the chat columns added after the first schema version.
+var chatColumns = []struct{ name, def string }{
+	{"unread_count", "INTEGER NOT NULL DEFAULT 0"},
+	{"marked_unread", "INTEGER NOT NULL DEFAULT 0"},
+	{"archived", "INTEGER NOT NULL DEFAULT 0"},
+	{"app_jid", "TEXT NOT NULL DEFAULT ''"},
+}
+
+// migrateChats adds the read and archive state columns to databases made by older versions.
+func migrateChats(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(chats)`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			def              sql.NullString
+		)
+		if err = rows.Scan(&cid, &name, &typ, &notNull, &def, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range chatColumns {
+		if !have[col.name] {
+			if _, err = db.Exec(`ALTER TABLE chats ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // restrictPermissions makes a SQLite database (and its WAL files) readable only by its owner.
@@ -224,29 +293,41 @@ func (s *MessageStore) CountMessages(ctx context.Context, chatJID string) (int, 
 // ListChats returns chats ordered by most recent activity. query filters by
 // chat name or JID (case-insensitive substring).
 func (s *MessageStore) ListChats(ctx context.Context, query string, groupsOnly, directOnly bool, limit, offset int) ([]Chat, error) {
+	return s.ListChatsFiltered(ctx, ChatFilter{Query: query, GroupsOnly: groupsOnly, DirectOnly: directOnly, Limit: limit, Offset: offset})
+}
+
+// ListChatsFiltered returns the chats matching f, most recently active first.
+func (s *MessageStore) ListChatsFiltered(ctx context.Context, f ChatFilter) ([]Chat, error) {
 	var where []string
 	var args []any
-	if query != "" {
+	if f.Query != "" {
 		where = append(where, "(c.name LIKE ? ESCAPE '\\' OR c.jid LIKE ? ESCAPE '\\')")
-		q := likePattern(query)
+		q := likePattern(f.Query)
 		args = append(args, q, q)
 	}
-	if groupsOnly {
+	if f.GroupsOnly {
 		where = append(where, "c.is_group = 1")
 	}
-	if directOnly {
+	if f.DirectOnly {
 		where = append(where, "c.is_group = 0")
+	}
+	if f.UnreadOnly {
+		where = append(where, "(c.unread_count > 0 OR c.marked_unread = 1)")
+	}
+	if f.Archived != nil {
+		where = append(where, "c.archived = ?")
+		args = append(args, *f.Archived)
 	}
 	clause := ""
 	if len(where) > 0 {
 		clause = "WHERE " + strings.Join(where, " AND ")
 	}
-	return s.queryChats(ctx, clause, "ORDER BY c.last_message_time DESC", limit, offset, args...)
+	return s.queryChats(ctx, clause, "ORDER BY c.last_message_time DESC", f.Limit, f.Offset, args...)
 }
 
 func (s *MessageStore) queryChats(ctx context.Context, where, order string, limit, offset int, args ...any) ([]Chat, error) {
 	rows, err := s.q.QueryContext(ctx, `
-		SELECT c.jid, c.name, c.is_group, c.last_message_time,
+		SELECT c.jid, c.name, c.is_group, c.last_message_time, c.unread_count, c.marked_unread, c.archived, c.app_jid,
 		       COALESCE(lm.text, ''), COALESCE(lm.type, ''), COALESCE(lm.sender_name, ''), COALESCE(lm.from_me, 0)
 		FROM chats c
 		LEFT JOIN messages lm ON lm.rowid = (
@@ -263,7 +344,7 @@ func (s *MessageStore) queryChats(ctx context.Context, where, order string, limi
 		var ts int64
 		var lastType, lastSender string
 		var lastFromMe bool
-		if err = rows.Scan(&c.JID, &c.Name, &c.IsGroup, &ts, &c.LastMessage, &lastType, &lastSender, &lastFromMe); err != nil {
+		if err = rows.Scan(&c.JID, &c.Name, &c.IsGroup, &ts, &c.UnreadCount, &c.MarkedUnread, &c.Archived, &c.AppJID, &c.LastMessage, &lastType, &lastSender, &lastFromMe); err != nil {
 			return nil, err
 		}
 		if ts > 0 {
